@@ -6,8 +6,16 @@ extends EditorExportPlatformExtension
 ## - Background: start the build, return at once, the file arrives later.
 ## - Await: `await` the build inside _export_project (does Godot wait for this?).
 ## - Block: loop with OS.delay_msec until the build ends (the editor freezes).
+## - Network: synchronously upload a test ZIP and wait for the server's response.
 
-enum Mode { BACKGROUND, AWAIT, BLOCK }
+enum Mode { BACKGROUND, AWAIT, BLOCK, NETWORK }
+
+const UPLOAD_HOST := "127.0.0.1"
+const UPLOAD_PORT := 8080
+const UPLOAD_PATH := "/upload"
+const UPLOAD_TIMEOUT_MSEC := 30_000
+const TEST_ZIP := "res://addons/shipthis-v2/test-20mb.zip"
+const BOUNDARY := "----ShipThisUploadBoundary"
 
 var target := "Android"
 var plugin  # the EditorPlugin in plugin.gd (untyped: it calls start_job)
@@ -54,7 +62,7 @@ func _get_export_options() -> Array:
 			"name": "mock/mode",
 			"type": TYPE_INT,
 			"hint": PROPERTY_HINT_ENUM,
-			"hint_string": "Background,Await,Block",
+			"hint_string": "Background,Await,Block,Network",
 			"default_value": Mode.BACKGROUND,
 		},
 		{
@@ -106,8 +114,95 @@ func _export_project(preset: EditorExportPreset, _debug: bool, path: String, _fl
 			await job.finished
 			add_message(EXPORT_MESSAGE_INFO, "ShipThis", "Build finished: " + path)
 			return OK
+		Mode.NETWORK:
+			return _upload_test_zip()
 		_:
 			return _export_blocking(path, seconds)
+
+
+## Blocking multipart upload to the local test server.
+## HTTPRequest needs idle frames to deliver request_completed, so it cannot be
+## awaited from _export_project. Drive HTTPClient directly instead and poll it
+## until the response is in; the editor freezes until the upload finishes.
+func _upload_test_zip() -> Error:
+	var file_path := ProjectSettings.globalize_path(TEST_ZIP)
+	var file := FileAccess.open(file_path, FileAccess.READ)
+	if file == null:
+		add_message(EXPORT_MESSAGE_ERROR, "ShipThis", "Cannot read " + file_path)
+		return ERR_FILE_NOT_FOUND
+	var payload := file.get_buffer(file.get_length())
+	var filename := file_path.get_file()
+	file.close()
+
+	var head := "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: application/zip\r\n\r\n" % [BOUNDARY, filename]
+	var tail := "\r\n--%s--\r\n" % BOUNDARY
+	var body := PackedByteArray()
+	body.append_array(head.to_utf8_buffer())
+	body.append_array(payload)
+	body.append_array(tail.to_utf8_buffer())
+
+	var client := HTTPClient.new()
+	var err := client.connect_to_host(UPLOAD_HOST, UPLOAD_PORT)
+	if err != OK:
+		return err
+
+	var deadline := Time.get_ticks_msec() + UPLOAD_TIMEOUT_MSEC
+	var status := client.get_status()
+	while status == HTTPClient.STATUS_CONNECTING or status == HTTPClient.STATUS_RESOLVING:
+		if Time.get_ticks_msec() >= deadline:
+			return ERR_TIMEOUT
+		client.poll()
+		OS.delay_msec(10)
+		status = client.get_status()
+	if status != HTTPClient.STATUS_CONNECTED:
+		add_message(EXPORT_MESSAGE_ERROR, "ShipThis", "Cannot connect to %s:%d" % [UPLOAD_HOST, UPLOAD_PORT])
+		return ERR_CANT_CONNECT
+
+	err = client.request_raw(
+		HTTPClient.METHOD_POST,
+		UPLOAD_PATH,
+		["Content-Type: multipart/form-data; boundary=%s" % BOUNDARY],
+		body
+	)
+	if err != OK:
+		add_message(EXPORT_MESSAGE_ERROR, "ShipThis", "Upload failed to start: %s" % err)
+		return err
+
+	status = client.get_status()
+	while status == HTTPClient.STATUS_REQUESTING:
+		if Time.get_ticks_msec() >= deadline:
+			return ERR_TIMEOUT
+		client.poll()
+		OS.delay_msec(10)
+		status = client.get_status()
+	if status != HTTPClient.STATUS_BODY and status != HTTPClient.STATUS_CONNECTED:
+		add_message(EXPORT_MESSAGE_ERROR, "ShipThis", "Upload failed: HTTP client status %d" % status)
+		return ERR_CONNECTION_ERROR
+
+	var response := PackedByteArray()
+	while status == HTTPClient.STATUS_BODY:
+		if Time.get_ticks_msec() >= deadline:
+			return ERR_TIMEOUT
+		client.poll()
+		var chunk := client.read_response_body_chunk()
+		if chunk.is_empty():
+			OS.delay_msec(1)
+		else:
+			response.append_array(chunk)
+		status = client.get_status()
+
+	var code := client.get_response_code()
+	client.close()
+	if code != 200:
+		var message := "Upload failed with HTTP %d" % code
+		add_message(EXPORT_MESSAGE_ERROR, "ShipThis", message)
+		print("[ShipThis] ", message)
+		return ERR_QUERY_FAILED
+
+	var success := "Uploaded %s (%d bytes): %s" % [filename, payload.size(), response.get_string_from_utf8()]
+	add_message(EXPORT_MESSAGE_INFO, "ShipThis", success)
+	print("[ShipThis] ", success)
+	return OK
 
 
 func _export_blocking(path: String, seconds: float) -> Error:

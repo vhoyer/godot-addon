@@ -18,7 +18,7 @@ config/features=PackedStringArray("4.7")
 
 [editor_plugins]
 
-enabled=PackedStringArray("res://addons/shipthis/plugin.cfg", "res://addons/shipthis_mock/plugin.cfg")
+enabled=PackedStringArray("res://addons/shipthis-v2/plugin.cfg")
 
 [rendering]
 
